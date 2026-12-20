@@ -1,5 +1,6 @@
 # Собранные данные
 data/
+reports/
 *.jsonl
 
 # Python

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Сбор текущей погоды с Open-Meteo и сохранение истории в JSON Lines.
+"""Сбор погоды в CSV (раз в час) и формирование утреннего дайджеста по запросу.
 
 Использование:
-    python weather.py                  # собрать замер и сохранить в data/weather.jsonl
-    python weather.py --show 5         # показать последние 5 записей
-    python weather.py --watch 15       # собирать каждые 15 минут (Ctrl+C — остановить)
-    python weather.py --city khabarovsk --print
+    python weather.py                          # замер -> data/weather.csv (пропуск, если час уже записан)
+    python weather.py --watch 60               # повторять сбор каждые 60 минут
+    python weather.py --show 5                 # последние 5 строк CSV
+    python weather.py --digest                 # дайджест -> reports/digest_<timestamp>.json (CSV не меняется)
+    python weather.py --digest out.json --text # дайджест в указанный файл + текстовая сводка в консоль
 """
 
 from __future__ import annotations
@@ -14,13 +15,12 @@ import argparse
 import json
 import sys
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-API_URL = "https://api.open-meteo.com/v1/forecast"
+from openmeteo import extract_now, fetch_current, fetch_digest
+from report import build_digest
+from storage import COLUMNS, append_row
 
 CITIES: dict[str, dict[str, object]] = {
     "khabarovsk": {
@@ -30,159 +30,77 @@ CITIES: dict[str, dict[str, object]] = {
     },
 }
 
-CURRENT_FIELDS = (
-    "temperature_2m",
-    "apparent_temperature",
-    "wind_speed_10m",
-    "precipitation",
-)
-DAILY_FIELDS = (
-    "temperature_2m_max",
-    "temperature_2m_min",
-    "precipitation_sum",
-    "wind_speed_10m_max",
-)
-TIMEZONE = "Asia/Vladivostok"
-
 PROJECT_DIR = Path(__file__).resolve().parent
-DEFAULT_DATA_FILE = PROJECT_DIR / "data" / "weather.jsonl"
+DEFAULT_CSV = PROJECT_DIR / "data" / "weather.csv"
+REPORTS_DIR = PROJECT_DIR / "reports"
 
 
-def build_url(city: dict[str, object]) -> str:
-    """Собрать URL запроса к Open-Meteo для города."""
-    params = {
-        "latitude": city["latitude"],
-        "longitude": city["longitude"],
-        "current": ",".join(CURRENT_FIELDS),
-        "daily": ",".join(DAILY_FIELDS),
-        "timezone": TIMEZONE,
-        "forecast_days": 1,
-    }
-    return f"{API_URL}?{urllib.parse.urlencode(params)}"
-
-
-def fetch(url: str, timeout: float = 10.0, retries: int = 3) -> dict:
-    """Запросить API с повторами при сетевых ошибках."""
-    last_error: Exception | None = None
-    for attempt in range(1, retries + 1):
-        try:
-            with urllib.request.urlopen(url, timeout=timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-            last_error = exc
-            if attempt < retries:
-                time.sleep(2 ** (attempt - 1))
-    raise RuntimeError(f"Не удалось получить данные ({retries} попыток): {last_error}")
-
-
-def build_record(city_key: str, city: dict[str, object], data: dict) -> dict:
-    """Превратить ответ API в запись для хранилища."""
-    current = data["current"]
-    daily = data["daily"]
-    return {
+def build_row(city_key: str, now: dict) -> dict:
+    """Строка CSV: поля замера из extract_now + метаданные."""
+    row: dict = {
         "collected_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "city": city_key,
-        "city_name": city["name"],
-        "observed_at": current["time"],
-        "current": {field: current.get(field) for field in CURRENT_FIELDS},
-        "today": {
-            "date": daily["time"][0],
-            "min_c": daily["temperature_2m_min"][0],
-            "max_c": daily["temperature_2m_max"][0],
-            "precip_mm": daily["precipitation_sum"][0],
-            "max_wind_kmh": daily["wind_speed_10m_max"][0],
-        },
     }
+    for col in COLUMNS:
+        if col in now:
+            row[col] = now[col]
+    return row
 
 
-def read_records(path: Path) -> list[dict]:
-    """Прочитать все записи из JSONL-файла."""
-    if not path.exists():
-        return []
-    records = []
-    with path.open("r", encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                records.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
-    return records
-
-
-def last_record_for_city(path: Path, city_key: str) -> dict | None:
-    """Найти последнюю запись по городу (читаем хвост файла)."""
-    if not path.exists():
-        return None
-    with path.open("rb") as fh:
-        fh.seek(0, 2)
-        size = fh.tell()
-        fh.seek(max(0, size - 4096))
-        tail = fh.read().decode("utf-8", errors="ignore")
-    for line in reversed(tail.splitlines()):
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            record = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if record.get("city") == city_key:
-            return record
-    return None
-
-
-def save_record(record: dict, path: Path, force: bool = False) -> bool:
-    """Дописать запись в JSONL. Возвращает False, если это дубликат."""
-    if not force:
-        last = last_record_for_city(path, record["city"])
-        if last and last.get("observed_at") == record["observed_at"]:
-            return False
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-    return True
-
-
-def collect(city_key: str, path: Path, force: bool = False, show: bool = False) -> bool:
-    """Сделать замер для города и сохранить его."""
+def collect(city_key: str, csv_path: Path) -> bool:
+    """Снять текущую погоду и дописать час в CSV. False — час уже записан."""
     city = CITIES[city_key]
-    data = fetch(build_url(city))
-    record = build_record(city_key, city, data)
-    if show:
-        print(json.dumps(record, ensure_ascii=False, indent=2))
-    saved = save_record(record, path, force=force)
-    current = record["current"]
+    data = fetch_current(city)
+    row = build_row(city_key, extract_now(data))
+    saved = append_row(csv_path, row)
+    stamp = row["observed_at"][5:16].replace("T", " ")
     if saved:
         print(
-            f"[{record['collected_at']}] {record['city_name']}: "
-            f"{current['temperature_2m']}°C "
-            f"(ощущается {current['apparent_temperature']}°C) -> сохранено",
+            f"[{stamp}] {city['name']}: {row['temperature_c']} °C "
+            f"(ощущается {row['apparent_c']} °C) -> {csv_path.name}",
             flush=True,
         )
     else:
-        print(
-            f"[{record['collected_at']}] {record['city_name']}: "
-            f"замер {record['observed_at']} уже сохранён, пропуск",
-            flush=True,
-        )
+        print(f"[{stamp}] {city['name']}: час уже записан в {csv_path.name}, пропуск", flush=True)
     return saved
 
 
-def show_last(path: Path, count: int) -> None:
-    """Напечатать последние count записей."""
-    records = read_records(path)
-    if not records:
-        print(f"Нет данных: {path}")
+def make_digest(city_key: str, out_path: Path | None, hazard_hours: int, print_text: bool) -> Path:
+    """Сформировать одноразовый файл дайджеста. Основной CSV не изменяется."""
+    city = CITIES[city_key]
+    data = fetch_digest(city)
+    digest = build_digest(city_key, city, data, hazard_hours=hazard_hours)
+    if out_path is None:
+        stamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+        out_path = REPORTS_DIR / f"digest_{stamp}.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(digest, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(out_path, flush=True)
+    if print_text:
+        print()
+        print("\n".join(digest["summary"]))
+    return out_path
+
+
+def show_last(csv_path: Path, count: int) -> None:
+    """Напечатать заголовок CSV и последние count строк."""
+    if not csv_path.exists():
+        print(f"Нет данных: {csv_path}")
         return
-    for record in records[-count:]:
-        print(json.dumps(record, ensure_ascii=False, indent=2))
+    lines = [line for line in csv_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    data_lines = lines[1:]
+    if not data_lines:
+        print(f"Нет данных: {csv_path}")
+        return
+    print(lines[0])
+    for line in data_lines[-max(count, 1):]:
+        print(line)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Сбор погоды с Open-Meteo в JSONL")
+    parser = argparse.ArgumentParser(
+        description="Погода Хабаровска: почасовой сбор в CSV и утренний дайджест"
+    )
     parser.add_argument(
         "--city",
         default="khabarovsk",
@@ -190,33 +108,42 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Город из справочника (по умолчанию: khabarovsk)",
     )
     parser.add_argument(
-        "--path",
+        "--csv",
         type=Path,
-        default=DEFAULT_DATA_FILE,
-        help=f"Файл хранилища (по умолчанию: {DEFAULT_DATA_FILE})",
+        default=DEFAULT_CSV,
+        help=f"CSV-хранилище (по умолчанию: {DEFAULT_CSV})",
     )
     parser.add_argument(
-        "--watch",
+        "--digest",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="PATH",
+        help="сформировать дайджест в отдельный файл (без PATH — reports/digest_<timestamp>.json); CSV не изменяется",
+    )
+    parser.add_argument(
+        "--text",
+        action="store_true",
+        help="напечатать текстовую сводку (используется вместе с --digest)",
+    )
+    parser.add_argument(
+        "--hazard-hours",
         type=int,
-        metavar="MINUTES",
-        help="Собирать в цикле каждые N минут",
+        default=24,
+        metavar="N",
+        help="горизонт поиска опасных явлений в дайджесте, часов (по умолчанию: 24)",
     )
     parser.add_argument(
         "--show",
         type=int,
         metavar="N",
-        help="Показать последние N записей и выйти",
+        help="показать последние N строк CSV и выйти",
     )
     parser.add_argument(
-        "--print",
-        dest="print_record",
-        action="store_true",
-        help="Печатать запись в JSON перед сохранением",
-    )
-    parser.add_argument(
-        "--force",
-        action="store_true",
-        help="Сохранять даже дубликат по observed_at",
+        "--watch",
+        type=int,
+        metavar="MINUTES",
+        help="повторять сбор каждые N минут (Ctrl+C — остановить)",
     )
     return parser.parse_args(argv)
 
@@ -225,10 +152,23 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
 
     if args.show:
-        show_last(args.path, args.show)
+        show_last(args.csv, args.show)
         return 0
 
-    if args.watch:
+    if args.text and args.digest is None:
+        print("--text используется только вместе с --digest", file=sys.stderr)
+        return 2
+
+    if args.digest is not None:
+        out = Path(args.digest) if args.digest else None
+        try:
+            make_digest(args.city, out, args.hazard_hours, args.text)
+        except RuntimeError as exc:
+            print(f"Ошибка: {exc}", file=sys.stderr)
+            return 1
+        return 0
+
+    if args.watch is not None:
         if args.watch <= 0:
             print("--watch должен быть положительным числом минут", file=sys.stderr)
             return 2
@@ -236,7 +176,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             while True:
                 try:
-                    collect(args.city, args.path, force=args.force, show=args.print_record)
+                    collect(args.city, args.csv)
                 except RuntimeError as exc:
                     print(f"Ошибка: {exc}", file=sys.stderr, flush=True)
                 time.sleep(args.watch * 60)
@@ -245,7 +185,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
     try:
-        collect(args.city, args.path, force=args.force, show=args.print_record)
+        collect(args.city, args.csv)
     except RuntimeError as exc:
         print(f"Ошибка: {exc}", file=sys.stderr)
         return 1
